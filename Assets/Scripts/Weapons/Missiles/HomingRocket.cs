@@ -17,6 +17,7 @@ public class HomingRocket : MonoBehaviour
     [SerializeField] private float damage = 50f;
     [SerializeField] private LayerMask hitMask = ~0;       // what the rocket can hit
     [SerializeField] private GameObject explosionPrefab;   // optional VFX
+    [SerializeField] private float _knockBack = 1000;
 
     private Transform target;
     private Transform owner;   // so the rocket ignores your own helicopter
@@ -31,7 +32,7 @@ public class HomingRocket : MonoBehaviour
 
     private void Start()
     {
-        //AudioManager.instance.PlayOneShot(FMODEvents.instance._missile_Launch,transform.position);
+        AudioManager.Instance.PlayOneShot(FMODEvents.Instance.Missile_Launch,transform.position);
     }
     private void Update()
     {
@@ -72,9 +73,10 @@ public class HomingRocket : MonoBehaviour
         transform.position += transform.forward * step;
     }
 
+    
     private void OnHit(Collider other, Vector3 point)
     {
-        //AudioManager.instance.PlayOneShot(FMODEvents.instance._missile_Explosion, transform.position);
+        AudioManager.Instance.PlayOneShot(FMODEvents.Instance.Explosion_Hit, transform.position);
         HealthComponent health = other.GetComponentInParent<HealthComponent>();
         Rigidbody rb = other.GetComponentInParent<Rigidbody>();
         if (health != null)
@@ -85,7 +87,7 @@ public class HomingRocket : MonoBehaviour
         {
             Vector3 dir = other.transform.position - transform.position;
             dir.Normalize();
-            rb.AddForce(dir * 100,ForceMode.Impulse);
+            rb.AddForce(dir * _knockBack,ForceMode.Impulse);
         }
         // ===============================================
 

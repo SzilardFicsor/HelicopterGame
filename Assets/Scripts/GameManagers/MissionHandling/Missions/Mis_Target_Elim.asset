@@ -1,0 +1,23 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 6e9a49e4e137cec4bb69dc50b5f3f87d, type: 3}
+  m_Name: Mis_Target_Elim
+  m_EditorClassIdentifier: Assembly-CSharp::MissionData
+  MissionName: Target elimination
+  MissionDescription: Airfield target elimination
+  objectives:
+  - objective: {fileID: 11400000, guid: 258f6e8553c698942ba2c61080bece7a, type: 2}
+    requiredAmount: 3
+  - objective: {fileID: 11400000, guid: 69185a8474f7f564797ff86099d72d88, type: 2}
+    requiredAmount: 2
+  cashReward: 100
+  rebellionPointReward: 30

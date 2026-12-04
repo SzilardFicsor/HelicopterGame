@@ -1,16 +1,18 @@
+using System;
 using UnityEngine;
 using UnityEngine.InputSystem;
 
 /// <summary>
-/// Arcade helicopter controller (Rigidbody + new Input System).
+/// Arcade helicopter controller (Rigidbody + new Input System) with an engine / RPM system.
 ///
 /// MOUSE  = moves the camera / aim direction. The helicopter turns to follow the aim.
 /// WASD   = move forward / left / back / right relative to the helicopter's heading.
 /// Ascend / Descend = vertical movement.
 ///
-/// Visual tilt is driven by what the player is COMMANDING (acceleration), not by speed,
-/// and the real thrust ramps in slightly after the tilt, so the heli visibly leans first
-/// and then accelerates / brakes.
+/// ENGINE
+///  - EngineRpm is 0..1. Off = 0, idle/hover = idleRpm (0.5), full forward/up speed = 1.
+///  - Lift and control come from the RPM. Engine off (or stalled) = no lift, the heli falls.
+///  - Other scripts control the engine with StartEngine(), StopEngine() and StallEngine().
 /// </summary>
 [RequireComponent(typeof(Rigidbody))]
 public class HelicopterController : MonoBehaviour
@@ -31,6 +33,14 @@ public class HelicopterController : MonoBehaviour
             this.acceleration = acceleration;
             this.deceleration = deceleration;
         }
+    }
+
+    public enum EngineState
+    {
+        Off,        // rpm spins down to 0, no control, no lift once rpm is low enough
+        Starting,   // rpm spinning up to idle
+        Running,    // normal flight, rpm follows the player's demand
+        Stalled     // rpm temporarily dropped, little or no lift
     }
 
     // ------------------------------------------------------------------ INPUT
@@ -54,6 +64,59 @@ public class HelicopterController : MonoBehaviour
     [SerializeField] private AxisSettings leftAxis = new AxisSettings(14f, 8f, 4f);
     [SerializeField] private AxisSettings upAxis = new AxisSettings(8f, 6f, 5f);
     [SerializeField] private AxisSettings downAxis = new AxisSettings(10f, 8f, 6f);
+
+    // ----------------------------------------------------------------- ENGINE
+    [Header("Engine - Start / Stop")]
+    [Tooltip("If true the engine is already running at idle when the scene starts. " +
+             "If false the heli sits dead until something calls StartEngine().")]
+    [SerializeField] private bool startWithEngineOn = false;
+
+    [Tooltip("RPM the engine settles at with no input (hover). Start-up kicks to this value.")]
+    [Range(0.2f, 0.9f)]
+    [SerializeField] private float idleRpm = 0.5f;
+
+    [Tooltip("Default start-up speed in RPM per second (0.25 = 2 seconds from 0 to idle). " +
+             "StartEngine(speed) can override this.")]
+    [SerializeField] private float defaultStartupSpeed = 0.25f;
+
+    [Tooltip("Default spin-down speed in RPM per second after StopEngine().")]
+    [SerializeField] private float defaultShutdownSpeed = 0.15f;
+
+    [Header("Engine - Load (what the player does moves the RPM)")]
+    [Tooltip("How fast RPM climbs toward the demanded value (RPM per second).")]
+    [SerializeField] private float rpmRiseSpeed = 0.8f;
+    [Tooltip("How fast RPM drops toward the demanded value (RPM per second).")]
+    [SerializeField] private float rpmFallSpeed = 0.5f;
+
+    [Tooltip("How much full-speed travel in each direction pushes RPM toward 1. 1 = reaches 1.0.")]
+    [Range(0f, 1f)][SerializeField] private float forwardRpmWeight = 1f;
+    [Range(0f, 1f)][SerializeField] private float upRpmWeight = 1f;
+    [Range(0f, 1f)][SerializeField] private float sideRpmWeight = 0.6f;
+    [Range(0f, 1f)][SerializeField] private float backwardRpmWeight = 0.5f;
+
+    [Tooltip("RPM removed while descending at full rate. Is clamped so RPM never drops below 'Full Lift Rpm' from descending alone.")]
+    [Range(0f, 0.5f)][SerializeField] private float descendRpmDrop = 0.1f;
+
+    [Header("Engine - Lift & Control")]
+    [Tooltip("At or above this RPM there is full lift and full control.")]
+    [Range(0.1f, 0.9f)][SerializeField] private float fullLiftRpm = 0.4f;
+    [Tooltip("At or below this RPM there is no lift and no control (free fall).")]
+    [Range(0f, 0.8f)][SerializeField] private float noLiftRpm = 0.2f;
+    [Tooltip("Gravity multiplier while the heli has no lift.")]
+    [SerializeField] private float gravityMultiplier = 1f;
+    [SerializeField] private float maxFallSpeed = 40f;
+    [Tooltip("Horizontal air drag (m/s²) when there is no power. Scaled by how much lift is missing.")]
+    [SerializeField] private float unpoweredDrag = 2f;
+    [Tooltip("Extra braking (m/s²) when lift comes back while falling faster than the normal descent speed.")]
+    [SerializeField] private float fallRecoveryDeceleration = 15f;
+
+    [Header("Engine - Stall")]
+    [Tooltip("RPM the engine drops to during a stall (unless StallEngine passes its own).")]
+    [Range(0f, 0.5f)][SerializeField] private float stallRpm = 0.1f;
+    [Tooltip("How fast RPM falls into the stall (RPM per second).")]
+    [SerializeField] private float stallFallSpeed = 1.5f;
+    [Tooltip("How fast RPM climbs back after the stall ends (RPM per second).")]
+    [SerializeField] private float stallRecoverSpeed = 0.5f;
 
     // ---------------------------------------------------------- DAMAGE SYSTEM
 
@@ -79,10 +142,11 @@ public class HelicopterController : MonoBehaviour
     [Range(0.1f, 1f)]
     [SerializeField] private float damagedTurningMultiplier = 0.55f;
 
-    [Header("Random Engine Stalling")]
+    [Header("Random Engine Stalling (low health)")]
+    [Tooltip("Seconds between random stalls while health is under the stall threshold.")]
     [SerializeField] private Vector2 stallInterval = new Vector2(8f, 18f);
+    [Tooltip("How long a stall lasts (also the default for StallEngine()).")]
     [SerializeField] private Vector2 stallDuration = new Vector2(1.5f, 3.5f);
-    [SerializeField] private float stallDropSpeed = 7f;
 
     [Header("Critical Damage - Spiral")]
     [SerializeField] private float criticalDescentSpeed = 8f;
@@ -90,13 +154,13 @@ public class HelicopterController : MonoBehaviour
     [SerializeField] private float criticalSpiralRate = 100f;
     [SerializeField] private float criticalSpinSpeed = 540f;
     [SerializeField] private float criticalSpinAcceleration = 180f;
+    [Tooltip("RPM per second the engine winds down at when the heli is destroyed.")]
+    [SerializeField] private float criticalSpinDownSpeed = 0.2f;
 
     private bool isSluggish;
-    private bool isStalling;
     private bool isCritical;
 
     private float stallCooldown;
-    private float stallRemaining;
 
     private float criticalSpinAngle;
     private float currentCriticalSpinSpeed;
@@ -155,21 +219,13 @@ public class HelicopterController : MonoBehaviour
     [Tooltip("How quickly the visual tilt follows its target. Higher = snappier lean (leads the thrust more clearly).")]
     [SerializeField] private float tiltResponse = 7f;
 
-    [Header("Hover feel")]
+    [Header("Hover feel (fades out with engine power)")]
     [Tooltip("Hover bob height in metres.")]
     [SerializeField] private float bobAmplitude = 0.12f;
     [Tooltip("Hover bob cycles per second.")]
     [SerializeField] private float bobFrequency = 0.6f;
     [Tooltip("Small constant pitch/roll wobble in degrees.")]
     [SerializeField] private float swayAngle = 0.8f;
-
-    [Header("Rotors (optional)")]
-    [SerializeField] private Transform mainRotor;
-    [SerializeField] private Vector3 mainRotorAxis = Vector3.up;
-    [SerializeField] private float mainRotorSpeed = 1080f;
-    [SerializeField] private Transform tailRotor;
-    [SerializeField] private Vector3 tailRotorAxis = Vector3.right;
-    [SerializeField] private float tailRotorSpeed = 1440f;
 
     // ----------------------------------------------------------------- STATE
 
@@ -197,6 +253,14 @@ public class HelicopterController : MonoBehaviour
     private Vector3 localVelocity; // x = right, y = up, z = forward (relative to body yaw)
     private Vector3 modelBasePosition;
 
+    // Engine runtime
+    private float engineRpm;
+    private float activeStartupSpeed;
+    private float activeShutdownSpeed;
+    private float activeStallRpm;
+    private float stallTimer;
+    private bool recoveringFromStall;
+
     // ----------------------------------------------------- PUBLIC READ-OUTS
     /// <summary>Where the player is looking/aiming (yaw, degrees). Camera follows this.</summary>
     public float AimYaw => aimYaw;
@@ -207,6 +271,15 @@ public class HelicopterController : MonoBehaviour
     /// <summary>The helicopter body's actual heading (lags behind the aim).</summary>
     public float Yaw => bodyYaw;
     public Vector3 LocalVelocity => localVelocity;
+
+    /// <summary>Engine RPM, 0..1. 0 = off, idleRpm = hover, 1 = full speed forward/up.</summary>
+    public float EngineRpm => engineRpm;
+    public EngineState CurrentEngineState { get; private set; } = EngineState.Off;
+    /// <summary>True while the engine is starting, running or stalled (i.e. not switched off).</summary>
+    public bool IsEngineOn => CurrentEngineState != EngineState.Off;
+    public bool IsStalled => CurrentEngineState == EngineState.Stalled;
+    /// <summary>0..1 how much lift/control the current RPM gives. 0 = free fall.</summary>
+    public float LiftFactor => Mathf.Clamp01(Mathf.InverseLerp(noLiftRpm, fullLiftRpm, engineRpm));
 
     public Vector3 Velocity
     {
@@ -228,11 +301,72 @@ public class HelicopterController : MonoBehaviour
         }
     }
 
+    /// <summary>Fired when a stall begins (existing event, kept for your audio/UI).</summary>
+    public event Action OnStallEvent;
+    /// <summary>Fired whenever the engine state changes (Off / Starting / Running / Stalled).</summary>
+    public event Action<EngineState> OnEngineStateChanged;
+
+    // ---------------------------------------------------------- ENGINE API
+    /// <summary>
+    /// Starts the engine. RPM spins up from where it is to idleRpm at 'startupSpeed' (RPM per second),
+    /// then the heli is in normal flight. Lift and control fade in as RPM rises.
+    /// Does nothing if the engine is already on. Pass nothing to use the default speed.
+    /// </summary>
+    public void StartEngine(float startupSpeed = -1f)
+    {
+        if (isCritical) return;
+        if (CurrentEngineState != EngineState.Off) return;
+
+        activeStartupSpeed = startupSpeed > 0f ? startupSpeed : defaultStartupSpeed;
+        recoveringFromStall = false;
+        SetEngineState(EngineState.Starting);
+    }
+
+    /// <summary>Switches the engine off. Control is lost immediately, RPM winds down and the heli falls.</summary>
+    public void StopEngine(float spinDownSpeed = -1f)
+    {
+        activeShutdownSpeed = spinDownSpeed > 0f ? spinDownSpeed : defaultShutdownSpeed;
+        stallTimer = 0f;
+        recoveringFromStall = false;
+        SetEngineState(EngineState.Off);
+    }
+
+    /// <summary>
+    /// Temporarily drops the RPM (and with it lift and control), then recovers.
+    /// duration &lt; 0 = random value from 'stallDuration'. stallToRpm &lt; 0 = use 'stallRpm'.
+    /// Only works while the engine is running (or already stalled, which extends the stall).
+    /// </summary>
+    public void StallEngine(float duration = -1f, float stallToRpm = -1f)
+    {
+        if (isCritical) return;
+        if (CurrentEngineState != EngineState.Running && CurrentEngineState != EngineState.Stalled) return;
+
+        float d = duration > 0f ? duration : UnityEngine.Random.Range(stallDuration.x, stallDuration.y);
+        activeStallRpm = stallToRpm >= 0f ? Mathf.Clamp01(stallToRpm) : stallRpm;
+
+        if (CurrentEngineState == EngineState.Stalled)
+        {
+            stallTimer = Mathf.Max(stallTimer, d);
+            return;
+        }
+
+        stallTimer = d;
+        SetEngineState(EngineState.Stalled);
+        OnStallEvent?.Invoke();
+    }
+
+    private void SetEngineState(EngineState newState)
+    {
+        if (CurrentEngineState == newState) return;
+        CurrentEngineState = newState;
+        OnEngineStateChanged?.Invoke(newState);
+    }
+
     // ------------------------------------------------------------- LIFECYCLE
     private void Awake()
     {
         rb = GetComponent<Rigidbody>();
-        rb.useGravity = false;
+        rb.useGravity = false;                                  // gravity is applied manually when there is no lift
         rb.constraints = RigidbodyConstraints.FreezeRotation; // rotation is driven by this script
         rb.interpolation = RigidbodyInterpolation.Interpolate;
         rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
@@ -247,6 +381,21 @@ public class HelicopterController : MonoBehaviour
         {
             modelBasePosition = modelRoot.localPosition;
             modelBaseRotation = modelRoot.localRotation;
+        }
+
+        activeStartupSpeed = defaultStartupSpeed;
+        activeShutdownSpeed = defaultShutdownSpeed;
+        activeStallRpm = stallRpm;
+
+        if (startWithEngineOn)
+        {
+            engineRpm = idleRpm;
+            CurrentEngineState = EngineState.Running;
+        }
+        else
+        {
+            engineRpm = 0f;
+            CurrentEngineState = EngineState.Off;
         }
     }
 
@@ -268,10 +417,8 @@ public class HelicopterController : MonoBehaviour
         if (healthComponent != null)
         {
             healthComponent.OnDamageEvent += HandleHealthChanged;
-
-
+            healthComponent.OnDeathEvent += HealthComponent_OnDeathEvent;
         }
-
     }
 
     private void OnDisable()
@@ -280,8 +427,7 @@ public class HelicopterController : MonoBehaviour
         if (healthComponent != null)
         {
             healthComponent.OnDamageEvent -= HandleHealthChanged;
-
-
+            healthComponent.OnDeathEvent -= HealthComponent_OnDeathEvent;
         }
     }
 
@@ -294,32 +440,50 @@ public class HelicopterController : MonoBehaviour
         pitchSmoothTime = Mathf.Max(0.001f, pitchSmoothTime);
         maxYawSpeed = Mathf.Max(1f, maxYawSpeed);
         counterThrustMultiplier = Mathf.Max(0f, counterThrustMultiplier);
+
+        // Keep the engine numbers consistent: noLift < fullLift <= idle, and descending never cuts lift.
+        fullLiftRpm = Mathf.Min(fullLiftRpm, idleRpm);
+        noLiftRpm = Mathf.Min(noLiftRpm, fullLiftRpm - 0.01f);
+        descendRpmDrop = Mathf.Clamp(descendRpmDrop, 0f, Mathf.Max(0f, idleRpm - fullLiftRpm));
+        defaultStartupSpeed = Mathf.Max(0.01f, defaultStartupSpeed);
+        defaultShutdownSpeed = Mathf.Max(0.01f, defaultShutdownSpeed);
+        rpmRiseSpeed = Mathf.Max(0.01f, rpmRiseSpeed);
+        rpmFallSpeed = Mathf.Max(0.01f, rpmFallSpeed);
+        stallFallSpeed = Mathf.Max(0.01f, stallFallSpeed);
+        stallRecoverSpeed = Mathf.Max(0.01f, stallRecoverSpeed);
     }
+
     private void HandleHealthChanged(float arg1)
     {
+        if (isCritical) return;
+
         float healthPercent = healthComponent.CurrentHealth / healthComponent.MaxHealth;
 
         isSluggish = healthPercent <= sluggishHealthThreshold;
 
-        if (healthPercent <= criticalHealthThreshold)
-        {
-            if (!isCritical)
-                StartCriticalDamage();
+        //if (healthPercent <= criticalHealthThreshold)
+        //{
+        //    if (!isCritical)
+        //        StartCriticalDamage();
 
-            return;
-        }
-
-        isCritical = false;
+        //    return;
+        //}
 
         if (healthPercent <= stallHealthThreshold && stallCooldown <= 0f)
-            stallCooldown = Random.Range(stallInterval.x, stallInterval.y);
+            stallCooldown = UnityEngine.Random.Range(stallInterval.x, stallInterval.y);
     }
+
+    private void HealthComponent_OnDeathEvent()
+    {
+        StartCriticalDamage();
+    }
+
     private void StartCriticalDamage()
     {
         isCritical = true;
 
-        isStalling = false;
-        stallRemaining = 0f;
+        stallTimer = 0f;
+        recoveringFromStall = false;
 
         currentCriticalSpinSpeed = 0f;
         criticalSpinAngle = 0f;
@@ -333,40 +497,111 @@ public class HelicopterController : MonoBehaviour
 
         accelCmdX = 0f;
         accelCmdZ = 0f;
+
+        // Engine winds down as the heli goes down.
+        StopEngine(criticalSpinDownSpeed);
     }
 
-    private void UpdateStalling(float dt)
+    /// <summary>Random stalls at low health. Goes through the same StallEngine() other scripts use.</summary>
+    private void UpdateRandomStalling(float dt)
     {
+        if (healthComponent == null || !isSluggish || CurrentEngineState != EngineState.Running)
+            return;
+
         float healthPercent = healthComponent.CurrentHealth / healthComponent.MaxHealth;
-        if (isSluggish == false ||
-            healthComponent == null ||
-            healthPercent > stallHealthThreshold)
-        {
-            isStalling = false;
-            stallRemaining = 0f;
+        if (healthPercent > stallHealthThreshold)
             return;
-        }
-
-        if (isStalling)
-        {
-            stallRemaining -= dt;
-
-            if (stallRemaining <= 0f)
-            {
-                isStalling = false;
-                stallCooldown = Random.Range(stallInterval.x, stallInterval.y);
-            }
-
-            return;
-        }
 
         stallCooldown -= dt;
 
         if (stallCooldown <= 0f)
         {
-            isStalling = true;
-            stallRemaining = Random.Range(stallDuration.x, stallDuration.y);
+            StallEngine();
+            stallCooldown = UnityEngine.Random.Range(stallInterval.x, stallInterval.y);
         }
+    }
+
+    // ---------------------------------------------------------------- ENGINE
+    private void UpdateEngine(float dt)
+    {
+        float targetRpm;
+        float rate;
+
+        switch (CurrentEngineState)
+        {
+            case EngineState.Off:
+                targetRpm = 0f;
+                rate = activeShutdownSpeed;
+                break;
+
+            case EngineState.Starting:
+                targetRpm = idleRpm;
+                rate = activeStartupSpeed;
+                break;
+
+            case EngineState.Stalled:
+                targetRpm = activeStallRpm;
+                rate = stallFallSpeed;
+
+                stallTimer -= dt;
+                if (stallTimer <= 0f)
+                {
+                    recoveringFromStall = true;
+                    SetEngineState(EngineState.Running);
+                }
+                break;
+
+            default: // Running
+                targetRpm = ComputeRunningTargetRpm();
+                rate = recoveringFromStall
+                    ? stallRecoverSpeed
+                    : (targetRpm > engineRpm ? rpmRiseSpeed : rpmFallSpeed);
+                break;
+        }
+
+        engineRpm = Mathf.MoveTowards(engineRpm, targetRpm, rate * dt);
+
+        if (CurrentEngineState == EngineState.Starting && engineRpm >= idleRpm - 0.001f)
+        {
+            engineRpm = idleRpm;
+            SetEngineState(EngineState.Running);
+        }
+
+        if (recoveringFromStall && CurrentEngineState == EngineState.Running && engineRpm >= targetRpm - 0.01f)
+            recoveringFromStall = false;
+    }
+
+    /// <summary>
+    /// RPM the player is asking for: idle + (how hard / fast they go forward, up, sideways or back),
+    /// minus a bit while descending. Uses both input and actual speed so RPM reacts immediately
+    /// and fades as the heli slows down.
+    /// </summary>
+    private float ComputeRunningTargetRpm()
+    {
+        float s = isSluggish ? damagedSpeedMultiplier : 1f; // "full speed" is relative to what the damaged heli can do
+
+        float fwd = DirectionalLoad(smoothedMove.y, localVelocity.z, forwardAxis.maxSpeed * s);
+        float back = DirectionalLoad(-smoothedMove.y, -localVelocity.z, backwardAxis.maxSpeed * s);
+        float right = DirectionalLoad(smoothedMove.x, localVelocity.x, rightAxis.maxSpeed * s);
+        float left = DirectionalLoad(-smoothedMove.x, -localVelocity.x, leftAxis.maxSpeed * s);
+        float up = DirectionalLoad(smoothedVertical, localVelocity.y, upAxis.maxSpeed * s);
+        float down = DirectionalLoad(-smoothedVertical, -localVelocity.y, downAxis.maxSpeed * s);
+
+        float load = Mathf.Max(
+            fwd * forwardRpmWeight,
+            back * backwardRpmWeight,
+            Mathf.Max(right, left) * sideRpmWeight,
+            up * upRpmWeight);
+
+        load = Mathf.Clamp01(load);
+
+        return Mathf.Clamp01(idleRpm + load * (1f - idleRpm) - down * descendRpmDrop);
+    }
+
+    private static float DirectionalLoad(float input, float velocity, float maxSpeed)
+    {
+        float speedFraction = maxSpeed > 0.01f ? velocity / maxSpeed : 0f;
+        return Mathf.Clamp01(Mathf.Max(input, speedFraction));
     }
 
     // ---------------------------------------------------------------- UPDATE
@@ -374,9 +609,7 @@ public class HelicopterController : MonoBehaviour
     private void Look_canceled(UnityEngine.InputSystem.InputAction.CallbackContext obj) { LookInput = Vector2.zero; }
     private void Look_performed(UnityEngine.InputSystem.InputAction.CallbackContext obj)
     {
-
         LookInput = obj.ReadValue<Vector2>();
-
     }
 
     private void Update()
@@ -395,9 +628,9 @@ public class HelicopterController : MonoBehaviour
     }
 
     private AxisSettings ScaleAxis(
-    AxisSettings axis,
-    float speedMultiplier,
-    float accelerationMultiplier)
+        AxisSettings axis,
+        float speedMultiplier,
+        float accelerationMultiplier)
     {
         return new AxisSettings(
             axis.maxSpeed * speedMultiplier,
@@ -405,6 +638,7 @@ public class HelicopterController : MonoBehaviour
             axis.deceleration * accelerationMultiplier
         );
     }
+
     private void CriticalFlightUpdate(float dt)
     {
         // Accelerate the visual spin.
@@ -437,54 +671,67 @@ public class HelicopterController : MonoBehaviour
             horizontalVelocity.z
         );
     }
+
     // ----------------------------------------------------------- FIXEDUPDATE
     private void FixedUpdate()
     {
         float dt = Time.fixedDeltaTime;
+
         // Critical damage overrides all normal flight movement.
         if (isCritical)
         {
+            UpdateEngine(dt); // keeps the RPM winding down (for audio)
             CriticalFlightUpdate(dt);
             return;
         }
 
-        UpdateStalling(dt);
+        UpdateRandomStalling(dt);
+        UpdateEngine(dt);
 
-        // 1) Read + smooth input
-        Vector2 rawMove = moveAction != null
+        // How much lift / control the engine currently gives (0 = none, 1 = full).
+        float power = LiftFactor;
+        bool controlEnabled = CurrentEngineState != EngineState.Off;
+
+        // 1) Read + smooth input (ignored while the engine is off)
+        Vector2 rawMove = (controlEnabled && moveAction != null)
             ? Vector2.ClampMagnitude(moveAction.action.ReadValue<Vector2>(), 1f)
             : Vector2.zero;
-        float rawVertical = Mathf.Clamp(ReadFloat(ascendAction) - ReadFloat(descendAction), -1f, 1f);
+        float rawVertical = controlEnabled
+            ? Mathf.Clamp(ReadFloat(ascendAction) - ReadFloat(descendAction), -1f, 1f)
+            : 0f;
 
         smoothedMove = Vector2.SmoothDamp(smoothedMove, rawMove, ref moveSmoothVelocity, inputSmoothTime, Mathf.Infinity, dt);
         smoothedVertical = Mathf.SmoothDamp(smoothedVertical, rawVertical, ref verticalSmoothVelocity, inputSmoothTime, Mathf.Infinity, dt);
 
-        // 2) Body follows the aim: yaw fully, pitch only a limited amount
-        float turnMultiplier = isSluggish
-               ? damagedTurningMultiplier
-               : 1f;
+        // 2) Body follows the aim: yaw fully, pitch only a limited amount. Both fade out with engine power.
+        float turnMultiplier = (isSluggish ? damagedTurningMultiplier : 1f) * power;
 
-        float effectiveYawSmoothTime = yawSmoothTime / turnMultiplier;
-        float effectiveMaxYawSpeed = maxYawSpeed * turnMultiplier;
+        if (turnMultiplier > 0.01f)
+        {
+            bodyYaw = Mathf.SmoothDampAngle(
+                bodyYaw,
+                aimYaw,
+                ref bodyYawVelocity,
+                yawSmoothTime / turnMultiplier,
+                maxYawSpeed * turnMultiplier,
+                dt
+            );
+        }
+        else
+        {
+            bodyYawVelocity = 0f;
+        }
 
-        bodyYaw = Mathf.SmoothDampAngle(
-            bodyYaw,
-            aimYaw,
-            ref bodyYawVelocity,
-            effectiveYawSmoothTime,
-            effectiveMaxYawSpeed,
-            dt
-        );
-        //bodyYaw = Mathf.SmoothDampAngle(bodyYaw, aimYaw, ref bodyYawVelocity, yawSmoothTime, maxYawSpeed, dt);
-        float desiredBodyPitch = Mathf.Clamp(aimPitch, -bodyPitchDown, bodyPitchUp);
+        float desiredBodyPitch = Mathf.Clamp(aimPitch, -bodyPitchDown, bodyPitchUp) * power;
         bodyPitch = Mathf.SmoothDamp(bodyPitch, desiredBodyPitch, ref bodyPitchVelocity, pitchSmoothTime, Mathf.Infinity, dt);
         rb.MoveRotation(Quaternion.Euler(-bodyPitch, bodyYaw, 0f));
 
         // 3) Velocity in yaw-local space (real rigidbody velocity is read every step, so collisions feed back)
         Quaternion yawRot = Quaternion.Euler(0f, bodyYaw, 0f);
         Vector3 local = Quaternion.Inverse(yawRot) * Velocity;
-        float speedMultiplier = isSluggish ? damagedSpeedMultiplier : 1f;
-        float accelerationMultiplier = isSluggish ? damagedAccelerationMultiplier : 1f;
+
+        float speedMultiplier = (isSluggish ? damagedSpeedMultiplier : 1f) * power;
+        float accelerationMultiplier = (isSluggish ? damagedAccelerationMultiplier : 1f) * power;
 
         AxisSettings effectiveRight = ScaleAxis(rightAxis, speedMultiplier, accelerationMultiplier);
         AxisSettings effectiveLeft = ScaleAxis(leftAxis, speedMultiplier, accelerationMultiplier);
@@ -499,26 +746,28 @@ public class HelicopterController : MonoBehaviour
         local.z = StepWithThrust(local.z, smoothedMove.y, effectiveForward, effectiveBackward,
             ref thrustZ, ref thrustZVelocity, out accelCmdZ, dt);
 
+        // Vertical: player control is scaled by lift, missing lift becomes gravity.
         ComputeTargetAndRate(local.y, smoothedVertical, effectiveUp, effectiveDown,
             out float targetY, out float rateY);
 
-        local.y = Mathf.MoveTowards(local.y, targetY, rateY * dt);
+        // Lift came back while falling faster than a normal descent: brake harder.
+        if (local.y < -effectiveDown.maxSpeed)
+            rateY = Mathf.Max(rateY, fallRecoveryDeceleration);
 
-        // Random engine stall: force a temporary loss of altitude.
-        if (isStalling)
+        local.y = Mathf.MoveTowards(local.y, targetY, rateY * power * dt);
+
+        if (power < 1f)
         {
-            local.y = Mathf.MoveTowards(
-                local.y,
-                -stallDropSpeed,
-                stallDropSpeed * 4f * dt
-            );
+            float missingLift = 1f - power;
+
+            local.y -= -Physics.gravity.y * gravityMultiplier * missingLift * dt;
+            local.y = Mathf.Max(local.y, -maxFallSpeed);
+
+            // No power = no thrust, so air drag slowly bleeds off horizontal speed.
+            float drag = unpoweredDrag * missingLift * dt;
+            local.x = Mathf.MoveTowards(local.x, 0f, drag);
+            local.z = Mathf.MoveTowards(local.z, 0f, drag);
         }
-
-        //local.x = StepWithThrust(local.x, smoothedMove.x, rightAxis, leftAxis, ref thrustX, ref thrustXVelocity, out accelCmdX, dt);
-        //local.z = StepWithThrust(local.z, smoothedMove.y, forwardAxis, backwardAxis, ref thrustZ, ref thrustZVelocity, out accelCmdZ, dt);
-
-        //ComputeTargetAndRate(local.y, smoothedVertical, upAxis, downAxis, out float targetY, out float rateY);
-        //local.y = Mathf.MoveTowards(local.y, targetY, rateY * dt);
 
         localVelocity = local;
         Velocity = yawRot * local;
@@ -592,10 +841,8 @@ public class HelicopterController : MonoBehaviour
     // --------------------------------------------------------------- VISUALS
     private void UpdateVisuals(float dt)
     {
-        if (mainRotor != null) mainRotor.Rotate(mainRotorAxis * (mainRotorSpeed * dt), Space.Self);
-        if (tailRotor != null) tailRotor.Rotate(tailRotorAxis * (tailRotorSpeed * dt), Space.Self);
-
         if (modelRoot == null) return;
+
         // Critical damage: spin the helicopter model independently
         // of the Rigidbody, preserving physics rotation constraints.
         if (isCritical)
@@ -610,6 +857,8 @@ public class HelicopterController : MonoBehaviour
             return;
         }
 
+        float power = LiftFactor; // hover bob / sway only make sense while the heli is actually flying
+
         float nz = NormalizeSpeed(localVelocity.z, forwardAxis, backwardAxis);
         float nx = NormalizeSpeed(localVelocity.x, rightAxis, leftAxis);
         float turn = Mathf.Clamp(bodyYawVelocity / maxYawSpeed, -1f, 1f);
@@ -621,17 +870,17 @@ public class HelicopterController : MonoBehaviour
         // accelCmdZ < 0  -> slowing down / going back  -> nose up (tilts back BEFORE speed drops)
         float pitchTilt = (accelCmdZ >= 0f ? accelCmdZ * accelPitchTilt : accelCmdZ * brakePitchTilt)
                           + nz * cruisePitchTilt
-                          + Mathf.Sin(t * bobFrequency * 1.3f) * swayAngle;
+                          + Mathf.Sin(t * bobFrequency * 1.3f) * swayAngle * power;
 
         // accelCmdX > 0 -> pushing right (incl. braking a leftward drift) -> bank right
         float roll = -(accelCmdX * accelBank + nx * cruiseBank)
                      - turn * turnBank
-                     + Mathf.Cos(t * bobFrequency * 0.9f) * swayAngle;
+                     + Mathf.Cos(t * bobFrequency * 0.9f) * swayAngle * power;
 
         Quaternion targetRot = Quaternion.Euler(pitchTilt, 0f, roll);
         modelRoot.localRotation = Quaternion.Slerp(modelRoot.localRotation, targetRot, 1f - Mathf.Exp(-tiltResponse * dt));
 
-        float bob = Mathf.Sin(t * bobFrequency * Mathf.PI * 2f) * bobAmplitude;
+        float bob = Mathf.Sin(t * bobFrequency * Mathf.PI * 2f) * bobAmplitude * power;
         modelRoot.localPosition = modelBasePosition + Vector3.up * bob;
     }
 

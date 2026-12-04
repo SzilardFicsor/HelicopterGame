@@ -1,5 +1,7 @@
 using UnityEngine;
 using System.Collections;
+using FMOD.Studio;
+using FMODUnity;
 
 public class MissileWarningSystem : MonoBehaviour
 {
@@ -29,7 +31,7 @@ public class MissileWarningSystem : MonoBehaviour
     private Coroutine blinkRoutine;
 
 
-    //private EventInstance instance;
+    private EventInstance instance;
     private float currentValue;
     private float targetValue;
     private float nextCheckTime;
@@ -37,7 +39,7 @@ public class MissileWarningSystem : MonoBehaviour
 
     void Start()
     {
-        //instance = RuntimeManager.CreateInstance(warningEvent);
+        instance = RuntimeManager.CreateInstance(FMODEvents.Instance.Warning_Inbound);
         _missileImboundUI.SetActive(false);
     }
 
@@ -52,7 +54,7 @@ public class MissileWarningSystem : MonoBehaviour
         if (!warningActive) return;
 
         currentValue = Mathf.MoveTowards(currentValue, targetValue, smoothing * Time.deltaTime);
-        //instance.setParameterByName(parameterName, currentValue);
+        instance.setParameterByName("HomingDistance", currentValue);
     }
     public void StartBlinking()
     {
@@ -126,23 +128,23 @@ public class MissileWarningSystem : MonoBehaviour
         StartBlinking();
         warningActive = true;
         currentValue = targetValue; // avoid sweeping through values on start
-        //instance.setParameterByName(parameterName, currentValue);
-        //instance.start();
+        instance.setParameterByName("HomingDistance", currentValue);
+        instance.start();
     }
 
     private void StopWarning()
     {
         StopBlinking();
         warningActive = false;
-        //instance.stop(FMOD.Studio.STOP_MODE.ALLOWFADEOUT);
+        instance.stop(FMOD.Studio.STOP_MODE.ALLOWFADEOUT);
     }
 
     void OnDestroy()
     {
-        //if (instance.isValid())
-        //{
-        //    instance.stop(FMOD.Studio.STOP_MODE.IMMEDIATE);
-        //    instance.release();
-        //}
+        if (instance.isValid())
+        {
+            instance.stop(FMOD.Studio.STOP_MODE.IMMEDIATE);
+            instance.release();
+        }
     }
 }

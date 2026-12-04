@@ -266,7 +266,7 @@ public class EnemyHelicopterAI : MonoBehaviour
     // DEATH AND DAMAGE
     // =========================================================
 
-    [Header("TEMP")]
+    [Header("Critical Spin")]
     private HealthComponent _healthComponent;
     [SerializeField] private float _controlLossthreshold = 0.2f;
     [SerializeField] private float _spinningForce = 15;
@@ -400,13 +400,13 @@ public class EnemyHelicopterAI : MonoBehaviour
     private void OnEnable()
     {
         if (_healthComponent != null)
-            _healthComponent.OnDamageEventUI += _healthComponent_OnDamageEvent;
+            _healthComponent.OnDamageEventVisual += _healthComponent_OnDamageEvent;
     }
 
     private void OnDisable()
     {
         if (_healthComponent != null)
-            _healthComponent.OnDamageEventUI -= _healthComponent_OnDamageEvent;
+            _healthComponent.OnDamageEventVisual -= _healthComponent_OnDamageEvent;
     }
 
     private void _healthComponent_OnDamageEvent(float arg1)

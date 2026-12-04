@@ -9,7 +9,7 @@ public class HealthComponent : MonoBehaviour
     public float AbsoluteHealth;
     public float DeathCountDown;
     public event Action<float> OnDamageEvent;
-    public event Action<float> OnDamageEventUI;
+    public event Action<float> OnDamageEventVisual;
     public event Action<float> OnBlockedAttackEvent;
     public event Action<float> OnHealEvent;
     public event Action OnDeathEvent;
@@ -24,7 +24,7 @@ public class HealthComponent : MonoBehaviour
 
     private void HealthComponent_OnDeathEvent()
     {
-        StartCoroutine(StartDeathCountDown(DeathCountDown));
+        //StartCoroutine(StartDeathCountDown(DeathCountDown));
     }
     private IEnumerator StartDeathCountDown(float countdown)
     {
@@ -54,7 +54,7 @@ public class HealthComponent : MonoBehaviour
         {
             OnDeathEvent?.Invoke();
         }
-        OnDamageEventUI?.Invoke(obj);
+        OnDamageEventVisual?.Invoke(obj);
     }
 
     public void Damage(float damage)

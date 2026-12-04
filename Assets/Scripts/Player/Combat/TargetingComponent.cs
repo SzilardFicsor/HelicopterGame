@@ -1,13 +1,15 @@
+using FMOD;
 using System.Collections;
 using UnityEngine;
-using static UnityEngine.GraphicsBuffer;
 
 public class TargetingComponent : MonoBehaviour
 {
     [Header("Components")]
     [SerializeField] private Camera _camera;
     [SerializeField] private Transform _gunBarrel;
-    [SerializeField]private RectTransform rectTransform;
+    [SerializeField] private Transform _realAimTransform;
+    [SerializeField] private RectTransform rectTransform;
+    [SerializeField] private RectTransform _realAimCrosshair;
 
     public LayerMask _hitMask = ~0;
     [Header("Targeting")]
@@ -18,6 +20,7 @@ public class TargetingComponent : MonoBehaviour
     [SerializeField] private float _targetingRange = 100;
     [SerializeField] private float _targetingRadius = 5;
     [SerializeField] private float _targetLossTime = 2;
+    [SerializeField] private float _realAimForwardDistance = 100;
 
 
     public Transform GetCurrentTarget()
@@ -54,7 +57,7 @@ public class TargetingComponent : MonoBehaviour
 
         // Calculate direction from gun tip to target
         Vector3 direction = (targetPoint - weaponBarrel.position).normalized;
-        Debug.DrawRay(weaponBarrel.position, direction * _targetingRange, Color.yellow);
+        UnityEngine.Debug.DrawRay(weaponBarrel.position, direction * _targetingRange, Color.yellow);
 
         return new Ray(weaponBarrel.position, direction);
     }
@@ -92,19 +95,22 @@ public class TargetingComponent : MonoBehaviour
     {
         TargetTransform = null;
         HasTarget = false;
-        Debug.Log("Target Lost!");
+        //UnityEngine.Debug.Log("Target Lost!");
     }
     private void SetTarget(Transform target)
     {
         TargetTransform = target;
         HasTarget = true;
-        Debug.Log($"Target Set:{TargetTransform.name}");
+        //UnityEngine.Debug.Log($"Target Set:{TargetTransform.name}");
     }
     private void LateUpdate()
     {
         if (TargetTransform == null)
         {
            rectTransform.gameObject.SetActive(false);
+           _realAimCrosshair.gameObject.SetActive(true);
+            Vector3 realScreenPos = _camera.WorldToScreenPoint(_realAimTransform.position);
+            _realAimCrosshair.position = realScreenPos;
             return;
         }
 
@@ -117,8 +123,8 @@ public class TargetingComponent : MonoBehaviour
             rectTransform.gameObject.SetActive(false);
             return;
         }
-
         rectTransform.gameObject.SetActive(true);
+        _realAimCrosshair.gameObject.SetActive(false);
 
         rectTransform.position = screenPosition;
     }
@@ -158,7 +164,7 @@ public class TargetingComponent : MonoBehaviour
             }
             else
             {
-                Debug.Log("NO TARGET");
+                //UnityEngine.Debug.Log("NO TARGET");
                 if (timerCoroutine == null && HasTarget)
                 {
                     _currentTargetInSights = false;
